@@ -17,6 +17,7 @@ Stdlib `http.server` only, matching `zoth-fast/router_proxy.py`.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import threading
@@ -93,14 +94,14 @@ class EgregoreServer:
     # -- lifecycle ----------------------------------------------------------
 
     def serve_forever(self, host: str = "127.0.0.1", port: int | None = None) -> None:
-        port = port or self.cfg.port
+        port = self.cfg.port if port is None else port
         handler = _make_handler(self)
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
         self._httpd.serve_forever()
 
     def start_background(self, host: str = "127.0.0.1", port: int | None = None) -> int:
-        port = port or self.cfg.port
+        port = self.cfg.port if port is None else port
         handler = _make_handler(self)
         self._httpd = ThreadingHTTPServer((host, port), handler)
         self._httpd.daemon_threads = True
@@ -115,18 +116,59 @@ class EgregoreServer:
             self._httpd = None
 
 
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB cap, refused before reading.
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    h = (host or "").split(":")[0].strip("[]").lower()
+    return h in ("127.0.0.1", "localhost", "::1") or h.endswith(".zoth")
+
+
+def _is_loopback_origin(origin: str | None) -> bool:
+    try:
+        from urllib.parse import urlparse
+        h = (urlparse(origin or "").hostname or "").lower()
+    except Exception:
+        return False
+    return h in ("127.0.0.1", "localhost", "::1") or h.endswith(".zoth")
+
+
+def _parse_int(value, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (ValueError, TypeError):
+        return default
+
+
 def _make_handler(server: EgregoreServer):
     cfg = server.cfg
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "zoth-egregore/0.1.0-beta"
+        sys_version = ""
 
         # -- plumbing ---------------------------------------------------
 
         def log_message(self, fmt, *args):  # keep the console usable
             if getattr(cfg, "verbose", False):
                 BaseHTTPRequestHandler.log_message(self, fmt, *args)
+
+        def _guard_host(self) -> bool:
+            if _is_loopback_host(self.headers.get("Host")):
+                return True
+            self._send(403, {"error": {"message": "forbidden", "type": "forbidden"}})
+            return False
+
+        def _cors_headers(self) -> None:
+            origin = self.headers.get("Origin") or ""
+            if _is_loopback_origin(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+
+        def _security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
 
         def _send(self, code: int, payload, ctype="application/json", extra: dict | None = None):
             if isinstance(payload, bytes):
@@ -138,31 +180,43 @@ def _make_handler(server: EgregoreServer):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._cors_headers()
+            self._security_headers()
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
+            if self.command == "HEAD":
+                return
             try:
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
         def _read_json(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if not length:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (ValueError, TypeError):
+                raise ValueError("malformed content-length")
+            if length <= 0:
                 return {}
+            if length > MAX_BODY_BYTES:
+                raise ValueError("body too large")
             raw = self.rfile.read(length)
             try:
-                return json.loads(raw.decode("utf-8", "replace"))
+                data = json.loads(raw.decode("utf-8"))
             except ValueError:
-                return {}
+                raise ValueError("malformed json")
+            if not isinstance(data, dict):
+                raise ValueError("malformed json")
+            return data
 
         def _sse_headers(self):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._cors_headers()
+            self._security_headers()
             self.end_headers()
 
         def _sse(self, obj: dict) -> bool:
@@ -176,15 +230,23 @@ def _make_handler(server: EgregoreServer):
         # -- routes -----------------------------------------------------
 
         def do_OPTIONS(self):  # noqa: N802
+            if not self._guard_host():
+                return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._cors_headers()
             self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header("Content-Length", "0")
+            self._security_headers()
             self.end_headers()
+
+        def do_HEAD(self):  # noqa: N802
+            return self.do_GET()
 
         def do_GET(self):  # noqa: N802
             from urllib.parse import parse_qs, urlparse
+            if not self._guard_host():
+                return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = parse_qs(parsed.query)
@@ -196,8 +258,8 @@ def _make_handler(server: EgregoreServer):
                 return self._send(200, {"object": "list", "data": _model_list(cfg)})
             if path in ("/v1/egregore/lenses", "/lenses.json"):
                 from .lenses import coverage, expand
-                n = max(1, min(64, int((qs.get("n") or ["12"])[0])))
-                seed = (qs.get("seed") or ["egregore"])[0]
+                n = _parse_int((qs.get("n") or ["12"])[0], 12, 1, 64)
+                seed = str((qs.get("seed") or ["egregore"])[0])[:128]
                 lenses = expand(n, seed=seed)
                 return self._send(200, {
                     "count": len(lenses),
@@ -211,7 +273,7 @@ def _make_handler(server: EgregoreServer):
                 from .zoth_tools import detect_zoth_environment, match_tools_for_prompt
                 q = (qs.get("q") or [""])[0]
                 probe = (qs.get("probe") or ["0"])[0] in ("1", "true", "yes")
-                limit = max(1, min(14, int((qs.get("limit") or ["6"])[0])))
+                limit = _parse_int((qs.get("limit") or ["6"])[0], 6, 1, 14)
                 return self._send(200, {
                     "environment": detect_zoth_environment(probe_daemons=probe),
                     "matched_tools": match_tools_for_prompt(q, limit=limit, probe_local=probe),
@@ -233,18 +295,31 @@ def _make_handler(server: EgregoreServer):
 
         def do_POST(self):  # noqa: N802
             path = self.path.split("?")[0].rstrip("/")
+            if not self._guard_host():
+                return
             if path == "/v1/chat/completions":
                 return self._chat_completions()
             if path == "/v1/completions":
                 return self._completions()
             if path in ("/v1/egregore/run", "/run"):
                 return self._explicit_run()
-            return self._send(404, {"error": {"message": f"no route {path}", "type": "not_found"}})
+            return self._send(404, {"error": {"message": "no route", "type": "not_found"}})
+
+        def _read_body_or_400(self):
+            try:
+                return self._read_json()
+            except ValueError as exc:
+                msg = str(exc)
+                self._send(413 if msg == "body too large" else 400,
+                            {"error": {"message": msg, "type": "invalid_request_error"}})
+                return None
 
         # -- handlers ---------------------------------------------------
 
         def _chat_completions(self):
-            body = self._read_json()
+            body = self._read_body_or_400()
+            if body is None:
+                return
             model = str(body.get("model") or cfg.model_id)
             messages = body.get("messages") or []
             stream = bool(body.get("stream"))
@@ -266,7 +341,7 @@ def _make_handler(server: EgregoreServer):
             try:
                 res = server.engine.run(prompt, agents=n_agents, mode=mode)
             except Exception as e:  # noqa: BLE001
-                return self._send(500, {"error": {"message": f"{type(e).__name__}: {e}",
+                return self._send(500, {"error": {"message": "engine error",
                                                   "type": "server_error"}})
             server.record(model, res)
             usage = {
@@ -310,7 +385,7 @@ def _make_handler(server: EgregoreServer):
             try:
                 res = server.engine.run(prompt, agents=n_agents, mode=mode, stream_cb=cb)
             except Exception as e:  # noqa: BLE001
-                emit({"content": f"\n\n[egregore error: {type(e).__name__}: {e}]"})
+                emit({"content": "\n\n[egregore error: engine error]"})
                 emit({}, finish="stop")
                 self._sse("[DONE]")
                 return
@@ -332,7 +407,9 @@ def _make_handler(server: EgregoreServer):
             server.record(model, res)
 
         def _completions(self):
-            body = self._read_json()
+            body = self._read_body_or_400()
+            if body is None:
+                return
             prompt = body.get("prompt") or ""
             if isinstance(prompt, list):
                 prompt = "\n".join(str(p) for p in prompt)
@@ -341,7 +418,7 @@ def _make_handler(server: EgregoreServer):
             try:
                 res = server.engine.run(prompt, agents=n_agents, mode=mode)
             except Exception as e:  # noqa: BLE001
-                return self._send(500, {"error": {"message": str(e), "type": "server_error"}})
+                return self._send(500, {"error": {"message": "engine error", "type": "server_error"}})
             server.record(model, res)
             return self._send(200, {
                 "id": "cmpl-" + uuid.uuid4().hex[:24], "object": "text_completion",
@@ -353,7 +430,9 @@ def _make_handler(server: EgregoreServer):
             })
 
         def _explicit_run(self):
-            body = self._read_json()
+            body = self._read_body_or_400()
+            if body is None:
+                return
             prompt = body.get("prompt") or body.get("input") or ""
             if not prompt:
                 return self._send(400, {"error": {"message": "prompt is required",
@@ -363,11 +442,15 @@ def _make_handler(server: EgregoreServer):
             if not agents and not mode:
                 mode = "auto"
             if agents:
-                agents = max(1, min(int(agents), cfg.max_agents))
+                try:
+                    agents = max(1, min(int(agents), cfg.max_agents))
+                except (ValueError, TypeError):
+                    return self._send(400, {"error": {"message": "invalid agents",
+                                                      "type": "invalid_request_error"}})
             try:
                 res = server.engine.run(prompt, agents=agents, mode=mode)
             except Exception as e:  # noqa: BLE001
-                return self._send(500, {"error": {"message": str(e), "type": "server_error"}})
+                return self._send(500, {"error": {"message": "engine error", "type": "server_error"}})
             server.record("explicit", res)
             return self._send(200, res.to_dict())
 
@@ -401,10 +484,10 @@ def _dashboard_html(server: EgregoreServer) -> str:
     lim, bud, cac = st["limiter"], st["budget"], st["cache"]
     recent = server.recent(12)
     rows = "".join(
-        f"<tr><td>{time.strftime('%H:%M:%S', time.localtime(r['ts']))}</td><td>{r['model']}</td>"
+        f"<tr><td>{time.strftime('%H:%M:%S', time.localtime(r['ts']))}</td><td>{html.escape(str(r['model']))}</td>"
         f"<td>{r['agents']}</td><td>{r['agreement']:.2f}</td><td>{r['waves']}</td>"
         f"<td>${r['cost_usd']:.6f}</td><td>{r['latency_s']:.1f}s</td>"
-        f"<td>{r['stopped_by']}</td></tr>" for r in recent) or \
+        f"<td>{html.escape(str(r['stopped_by']))}</td></tr>" for r in recent) or \
         "<tr><td colspan=8>no runs yet — launch a deliberation below or POST /v1/chat/completions</td></tr>"
     return f"""<!doctype html><html lang="en"><head><meta charset=utf-8>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">

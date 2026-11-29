@@ -112,3 +112,79 @@ def test_http_lenses_and_dashboard_endpoints(tmp_path):
         assert "Live Deliberation Console" in html
     finally:
         server.stop()
+
+
+def _raw_request(port, method, path, headers, body=None):
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.putrequest(method, path, skip_host=True)
+    for k, v in headers.items():
+        conn.putheader(k, v)
+    conn.endheaders(body)
+    resp = conn.getresponse()
+    out = (resp.status, dict(resp.getheaders()), resp.read())
+    conn.close()
+    return out
+
+
+def test_http_host_allowlist_and_cors_and_headers(tmp_path):
+    eng = _engine(tmp_path)
+    server = EgregoreServer(eng, eng.cfg)
+    port = server.start_background(port=0)
+    try:
+        code, _, _ = _raw_request(port, "GET", "/health", {"Host": "evil.example.com"})
+        assert code == 403
+        code, _, _ = _raw_request(port, "POST", "/v1/chat/completions", {"Host": "169.254.169.254"})
+        assert code == 403
+        code, headers, body = _raw_request(port, "GET", "/health",
+                                           {"Host": "127.0.0.1", "Origin": "http://127.0.0.1:3000"})
+        assert code == 200
+        assert headers.get("Access-Control-Allow-Origin") == "http://127.0.0.1:3000"
+        assert headers.get("Vary") == "Origin"
+        assert headers.get("X-Content-Type-Options") == "nosniff"
+        assert headers.get("Referrer-Policy") == "no-referrer"
+        assert "Python" not in headers.get("Server", "")
+        _, headers, _ = _raw_request(port, "GET", "/health",
+                                     {"Host": "127.0.0.1", "Origin": "https://evil.example.com"})
+        assert "Access-Control-Allow-Origin" not in headers
+        code, headers, _ = _raw_request(port, "OPTIONS", "/v1/chat/completions",
+                                        {"Host": "127.0.0.1", "Origin": "http://127.0.0.1:3000"})
+        assert code == 204
+        assert headers.get("Access-Control-Allow-Origin") == "http://127.0.0.1:3000"
+    finally:
+        server.stop()
+
+
+def test_http_body_guards_and_neutral_errors(tmp_path):
+    eng = _engine(tmp_path)
+    server = EgregoreServer(eng, eng.cfg)
+    port = server.start_background(port=0)
+    try:
+        code, _, body = _raw_request(port, "POST", "/v1/chat/completions",
+                                     {"Host": "127.0.0.1", "Content-Type": "application/json",
+                                      "Content-Length": "7"}, body=b"{broken")
+        assert code == 400
+        assert b"malformed json" in body
+        assert b"Traceback" not in body
+        big = b'{"model":"x","messages":[]}' + b" " * (2 * 1024 * 1024)
+        code, _, body = _raw_request(port, "POST", "/v1/chat/completions",
+                                     {"Host": "127.0.0.1", "Content-Type": "application/json",
+                                      "Content-Length": str(len(big))}, body=big)
+        assert code == 413
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+            assert r.status == 200
+        code, _, _ = _raw_request(port, "GET", "/v1/egregore/lenses?n=nope&seed=x",
+                                  {"Host": "127.0.0.1"})
+        assert code == 200
+        code, _, body = _raw_request(port, "POST", "/v1/egregore/run",
+                                     {"Host": "127.0.0.1", "Content-Type": "application/json",
+                                      "Content-Length": "2"}, body=b"{}")
+        assert code == 400
+        probe = b'{"prompt":"hi","agents":"many"}'
+        code, _, body = _raw_request(port, "POST", "/v1/egregore/run",
+                                     {"Host": "127.0.0.1", "Content-Type": "application/json",
+                                      "Content-Length": str(len(probe))}, body=probe)
+        assert code == 400
+        assert b"invalid agents" in body
+    finally:
+        server.stop()
