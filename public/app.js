@@ -963,5 +963,65 @@ zoth-egregore run "Design a lock-free ring buffer telemetry schema" -n 64`,
       promptEl.value = PRESETS.consensus.prompt;
       runDeliberation('consensus');
     }
+
+    // Shareable deliberation links (?preset=&mode=). Prefill only — never convenes.
+    window.__egregoreApplyView = function () {
+      if (window.__egregoreViewConsumed || typeof EgregoreShare === 'undefined') return;
+      window.__egregoreViewConsumed = true;
+      const v = EgregoreShare.parseEgregoreView(window.location.search || '');
+      if (!v) return;
+      if (v.preset && typeof PRESETS !== 'undefined' && PRESETS[v.preset]) {
+        currentPreset = v.preset;
+        document.querySelectorAll('[data-preset]').forEach((b) => {
+          b.classList.toggle('active', b.getAttribute('data-preset') === v.preset);
+        });
+        if (promptEl) promptEl.value = PRESETS[v.preset].prompt;
+      }
+      if (v.mode && modeEl) {
+        modeEl.value = v.mode;
+      }
+      try {
+        if (typeof updateDeterministicRouting === 'function') {
+          updateDeterministicRouting(promptEl ? promptEl.value : '', modeEl ? modeEl.value : 'auto', currentPreset);
+        }
+      } catch (e) { /* routing trace decorative; prompt already prefilled */ }
+    };
+    const btnCopyView = document.getElementById('btn-copy-view');
+    if (btnCopyView) {
+      btnCopyView.addEventListener('click', () => {
+        const q = (typeof EgregoreShare !== 'undefined') ? EgregoreShare.buildEgregoreQuery({
+          preset: currentPreset,
+          mode: modeEl ? modeEl.value : 'auto'
+        }) : '';
+        const link = window.location.origin + window.location.pathname + q;
+        const done = () => {
+          const orig = btnCopyView.textContent;
+          btnCopyView.textContent = '✓ View link copied';
+          setTimeout(() => { btnCopyView.textContent = orig; }, 1600);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(link).then(done).catch(() => {
+            fallbackCopyEgregoreLink(link, done);
+          });
+        } else {
+          fallbackCopyEgregoreLink(link, done);
+        }
+      });
+    }
+    function fallbackCopyEgregoreLink(link, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = link;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (e) { /* clipboard unavailable; link still built */ }
+      if (done) done();
+    }
+    try { window.__egregoreApplyView(); } catch (e) { /* default consensus already loaded */ }
   });
 })();
