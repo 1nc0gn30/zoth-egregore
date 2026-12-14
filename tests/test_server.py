@@ -117,14 +117,20 @@ def test_http_lenses_and_dashboard_endpoints(tmp_path):
 def _raw_request(port, method, path, headers, body=None):
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    conn.putrequest(method, path, skip_host=True)
-    for k, v in headers.items():
-        conn.putheader(k, v)
-    conn.endheaders(body)
-    resp = conn.getresponse()
-    out = (resp.status, dict(resp.getheaders()), resp.read())
-    conn.close()
-    return out
+    try:
+        conn.putrequest(method, path, skip_host=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        try:
+            conn.endheaders(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Server may legitimately reject oversized payloads with 413 and
+            # close the socket before the client finishes streaming the body.
+            pass
+        resp = conn.getresponse()
+        return (resp.status, dict(resp.getheaders()), resp.read())
+    finally:
+        conn.close()
 
 
 def test_http_host_allowlist_and_cors_and_headers(tmp_path):
